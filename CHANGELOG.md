@@ -35,7 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   publication was also unsynchronised, a data race `go test -race` reported.
   `Start` now builds the mailbox with the init event already at its head and
   publishes it atomically, so a racing producer is either refused with
-  `ErrInstanceStopped`, as before `Start`, or queues behind `on_init`.
+  `ErrInstanceStopped`, as before `Start`, or queues behind `on_init`. A `Stop`
+  that races `Start` no longer leaves `Start` waiting forever.
 
 ## [0.9.0] - 2026-11-27
 

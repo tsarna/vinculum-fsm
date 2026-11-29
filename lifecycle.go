@@ -29,13 +29,15 @@ func (inst *Instance) Start(ctx context.Context) error {
 	inst.pending.Add(1)
 	inst.eventCh <- Event{Name: initEventName, internal: internalInit}
 
+	// Counted before publication, so a Stop that sees started also waits for
+	// the loop.
 	var wg sync.WaitGroup
 	inst.wg = &wg
+	wg.Add(1)
 
 	// Published before the loop starts, so on_init can send to its own machine.
 	inst.started.Store(true)
 
-	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		inst.eventLoop(ctx)
@@ -82,9 +84,13 @@ func (inst *Instance) Stop() error {
 		inst.wg.Wait()
 	}
 	// Discard what the loop did not reach — a shutdown event ends it early —
-	// and take each off the count.
-	for range inst.eventCh {
+	// and take each off the count. A Stop racing Start can leave the init event
+	// unread, and Start is waiting on it.
+	for evt := range inst.eventCh {
 		inst.pending.Add(-1)
+		if evt.internal == internalInit {
+			close(inst.initCh)
+		}
 	}
 	return nil
 }

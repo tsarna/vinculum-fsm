@@ -297,3 +297,40 @@ func TestLifecycle_OnInitCanEnqueueOntoItsOwnMachine(t *testing.T) {
 	}
 	waitFor(t, func() bool { return inst.CurrentState() == "ready" }, "the event on_init sent to run")
 }
+
+// A Stop racing Start does not leave Start waiting for an on_init that will
+// never run, with or without a shutdown_event.
+func TestLifecycle_StopRacingStartLetsStartReturn(t *testing.T) {
+	for _, shutdown := range []string{"", "shutdown"} {
+		for round := 0; round < 200; round++ {
+			d := NewDefinition("idle")
+			d.AddState(&StateDef{Name: "idle"})
+			if shutdown != "" {
+				d.ShutdownEvent = shutdown
+				d.AddEvent(&EventDef{
+					Name:        shutdown,
+					Transitions: []*TransitionDef{{FromState: "*", ToState: "idle"}},
+				})
+			}
+			inst := NewInstance("test", d)
+			NewFsmCapsule(inst)
+
+			started := make(chan error, 1)
+			go func() { started <- inst.Start(context.Background()) }()
+			for !inst.started.Load() {
+			}
+			if err := inst.Stop(); err != nil {
+				t.Fatalf("Stop() error: %v", err)
+			}
+			select {
+			case err := <-started:
+				if err != nil {
+					t.Fatalf("Start() error: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("shutdown_event %q, round %d: Start never returned after a racing Stop",
+					shutdown, round)
+			}
+		}
+	}
+}
