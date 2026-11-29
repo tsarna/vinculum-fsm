@@ -84,7 +84,8 @@ func (inst *Instance) Configure(def *Definition) {
 }
 
 // SetTracerProvider configures tracing for this instance. If tp is non-nil,
-// each transition creates a span with FSM-specific attributes. Must be
+// each event that runs a hook, and on_init, gets a span with FSM-specific
+// attributes, on which hook errors are recorded. Must be
 // called before Start.
 func (inst *Instance) SetTracerProvider(tp trace.TracerProvider) {
 	if tp != nil {

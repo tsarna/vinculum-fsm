@@ -38,6 +38,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ErrInstanceStopped`, as before `Start`, or queues behind `on_init`. A `Stop`
   that races `Start` no longer leaves `Start` waiting forever.
 
+- **A hook error outside a transition is no longer recorded on the enqueuer's
+  span** (#26). A guard, the `on_error` behind it, `on_event`, and `on_init` ran
+  without a span of the FSM's own, so their errors were recorded on whatever
+  span the event's sender had, in an unrelated trace: an HTTP request's span,
+  say, marked failed because a machine it fed rejected an event some time
+  later. With a tracer configured, every event that runs a hook now gets an
+  FSM span, `fsm.<machine>/<event>` (`fsm.<machine>/on_init` for `on_init`),
+  and its hook errors are recorded there. A guard now runs inside the span of
+  the transition it decides, and `fsm.new_state` is set only once a transition
+  is taken (to the unchanged state when `on_event` runs instead). An event
+  that runs no hook still gets no span. Without a tracer, hook errors are no
+  longer recorded on any span.
+
 ## [0.9.0] - 2026-11-27
 
 ### Changed

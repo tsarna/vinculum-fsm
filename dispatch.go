@@ -17,29 +17,37 @@ import (
 func (inst *Instance) processEvent(ctx context.Context, evt Event) {
 	def := inst.definition
 
-	// If the event was already determined to be unmatched by topic matching,
-	// go straight to on_event without looking up by name.
-	if evt.unmatched {
-		inst.fireOnEvent(ctx, evt)
-		return
+	// An event already found unmatched by topic matching goes straight to
+	// on_event, without a lookup by name; so does one no event definition names.
+	var eventDef *EventDef
+	if !evt.unmatched {
+		eventDef = def.EventByName(evt.Name)
 	}
-
-	// Find the EventDef for this event name.
-	eventDef := def.EventByName(evt.Name)
 	if eventDef == nil {
-		// No event definition matches -- fire on_event on the current state if present.
-		inst.fireOnEvent(ctx, evt)
+		inst.fireOnEvent(ctx, evt, false)
 		return
 	}
 
-	// Build the base hook context (before we know old/new state for transition).
 	currentState := inst.CurrentState()
+
+	// A guard is a hook like any other, so its work and its errors belong in
+	// the span of the event it decides: when one will run, the span starts
+	// before matching. Otherwise it starts only once there is a hook to run.
+	var span trace.Span
+	defer func() {
+		if span != nil {
+			span.End()
+		}
+	}()
+	if hasGuard(eventDef, currentState) {
+		ctx, span = inst.startEventSpan(ctx, evt, currentState)
+	}
 
 	// Match a transition: explicit from-state first, then wildcard.
 	tr := inst.matchTransition(ctx, eventDef, currentState)
 	if tr == nil {
 		// No transition matches -- fire on_event on the current state if present.
-		inst.fireOnEvent(ctx, evt)
+		inst.fireOnEvent(ctx, evt, span != nil)
 		return
 	}
 
@@ -55,28 +63,11 @@ func (inst *Instance) processEvent(ctx context.Context, evt Event) {
 		Fsm:         inst.capsuleVal,
 	}
 
-	// Start a tracing span for this transition if a tracer is configured.
-	// The FSM event loop processes events asynchronously relative to whatever
-	// enqueued them (bus delivery, reactive callback, direct EnqueueEvent
-	// caller). By the time we dequeue and process, the enqueuing caller's
-	// span has typically ended — so a child span would violate OTel's
-	// parent-before-child discipline. Instead, create a new root span with
-	// a Link back to the caller's span for causal correlation (matches
-	// vinculum-bus's deliverAsync pattern).
-	if inst.tracer != nil {
-		link := trace.LinkFromContext(ctx)
-		var span trace.Span
-		ctx, span = inst.tracer.Start(ctx, fmt.Sprintf("fsm.%s/%s", inst.name, evt.Name),
-			trace.WithNewRoot(),
-			trace.WithLinks(link),
-			trace.WithAttributes(
-				attribute.String("fsm.name", inst.name),
-				attribute.String("fsm.event", evt.Name),
-				attribute.String("fsm.old_state", currentState),
-				attribute.String("fsm.new_state", tr.ToState),
-			),
-		)
-		defer span.End()
+	if span == nil {
+		ctx, span = inst.startEventSpan(ctx, evt, currentState)
+	}
+	if span != nil {
+		span.SetAttributes(attribute.String("fsm.new_state", tr.ToState))
 	}
 
 	oldStateDef := def.States[currentState]
@@ -165,12 +156,25 @@ func (inst *Instance) evaluateGuard(ctx context.Context, tr *TransitionDef) bool
 	return result
 }
 
-// fireOnEvent calls the current state's on_event hook if it exists.
-func (inst *Instance) fireOnEvent(ctx context.Context, evt Event) {
+// fireOnEvent calls the current state's on_event hook if it exists. Unless
+// inSpan says the caller already started the event's span, it starts one for
+// the hook.
+func (inst *Instance) fireOnEvent(ctx context.Context, evt Event, inSpan bool) {
 	currentState := inst.CurrentState()
 	stateDef := inst.definition.States[currentState]
 	if stateDef == nil || stateDef.OnEvent == nil {
 		return
+	}
+
+	if !inSpan {
+		var span trace.Span
+		ctx, span = inst.startEventSpan(ctx, evt, currentState)
+		if span != nil {
+			defer span.End()
+		}
+	}
+	if span := inst.ownedSpan(ctx); span != nil {
+		span.SetAttributes(attribute.String("fsm.new_state", currentState))
 	}
 
 	hookCtx := &HookContext{
@@ -186,6 +190,69 @@ func (inst *Instance) fireOnEvent(ctx context.Context, evt Event) {
 	inst.callHook(ctx, hookCtx, "on_event", stateDef.OnEvent)
 }
 
+// hasGuard reports whether matching eventDef in currentState will evaluate a
+// guard.
+func hasGuard(eventDef *EventDef, currentState string) bool {
+	for _, tr := range eventDef.Transitions {
+		if tr.Guard != nil && (tr.FromState == currentState || tr.FromState == "*") {
+			return true
+		}
+	}
+	return false
+}
+
+// ownedSpanKey keys the span this package started for the hooks it is
+// running, so a hook error is recorded only there.
+type ownedSpanKey struct{}
+
+type ownedSpanValue struct {
+	inst *Instance
+	span trace.Span
+}
+
+// startEventSpan starts the span for the hooks one event runs, or returns a
+// nil span if no tracer is configured.
+func (inst *Instance) startEventSpan(ctx context.Context, evt Event, currentState string) (context.Context, trace.Span) {
+	return inst.startSpan(ctx, evt.Name,
+		attribute.String("fsm.event", evt.Name),
+		attribute.String("fsm.old_state", currentState),
+	)
+}
+
+// startSpan starts a span named fsm.<machine>/<name>, or returns a nil span if
+// no tracer is configured.
+//
+// The FSM event loop processes events asynchronously relative to whatever
+// enqueued them (bus delivery, reactive callback, direct EnqueueEvent caller).
+// By the time we dequeue and process, the enqueuing caller's span has
+// typically ended — so a child span would violate OTel's parent-before-child
+// discipline. Instead, create a new root span with a Link back to the caller's
+// span for causal correlation (matches vinculum-bus's deliverAsync pattern).
+func (inst *Instance) startSpan(ctx context.Context, name string, attrs ...attribute.KeyValue) (context.Context, trace.Span) {
+	if inst.tracer == nil {
+		return ctx, nil
+	}
+	link := trace.LinkFromContext(ctx)
+	ctx, span := inst.tracer.Start(ctx, fmt.Sprintf("fsm.%s/%s", inst.name, name),
+		trace.WithNewRoot(),
+		trace.WithLinks(link),
+		trace.WithAttributes(append([]attribute.KeyValue{attribute.String("fsm.name", inst.name)}, attrs...)...),
+	)
+	return context.WithValue(ctx, ownedSpanKey{}, ownedSpanValue{inst: inst, span: span}), span
+}
+
+// ownedSpan returns the span this instance started for the hooks ctx is
+// running, or nil. The span in ctx is otherwise someone else's — the
+// enqueuer's, or another machine's whose hook sent the event — and an error in
+// this machine's hooks is not theirs to report.
+func (inst *Instance) ownedSpan(ctx context.Context) trace.Span {
+	v, ok := ctx.Value(ownedSpanKey{}).(ownedSpanValue)
+	if !ok || v.inst != inst || trace.SpanFromContext(ctx) != v.span {
+		return nil
+	}
+	return v.span
+}
+
 // callHook invokes a hook function and routes any error to the error handler.
 func (inst *Instance) callHook(ctx context.Context, hookCtx *HookContext, hookName string, hook HookFunc) {
 	if err := hook(ctx, hookCtx); err != nil {
@@ -194,10 +261,9 @@ func (inst *Instance) callHook(ctx context.Context, hookCtx *HookContext, hookNa
 }
 
 // handleHookError routes a hook error to the on_error handler if configured,
-// and records the error on the active span (if tracing).
+// and records the error on the span this instance started for the hook, if any.
 func (inst *Instance) handleHookError(ctx context.Context, hookCtx *HookContext, hookName string, err error) {
-	// Record on the active span if tracing.
-	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+	if span := inst.ownedSpan(ctx); span != nil && span.IsRecording() {
 		span.RecordError(err, trace.WithAttributes(attribute.String("fsm.hook", hookName)))
 		span.SetStatus(codes.Error, err.Error())
 	}
