@@ -185,10 +185,8 @@ func TestAProducerBlockedOnAFullMailboxIsCounted(t *testing.T) {
 		t.Fatalf("the mailbox should hold exactly the one event that fits; length %d", length)
 	}
 
-	// Let it through before the test ends. Stopping the machine while the
-	// producer is still blocked would close the mailbox under a live send — a
-	// data race of its own (tsarna/vinculum-fsm#22), and not this test's
-	// subject.
+	// Let it through: what Stop does to a producer it finds blocked is
+	// TestStopReleasesAProducerBlockedOnAFullMailbox's subject, not this one's.
 	releaseGate()
 	if err := <-accepted; err != nil {
 		t.Fatalf("the blocked producer's event was refused once there was room for it: %v", err)
@@ -546,5 +544,116 @@ func TestStopDropsTheCountForWhatItAbandoned(t *testing.T) {
 	}
 	if got := inst.CurrentState(); got != "stopped" {
 		t.Fatalf("the shutdown event should have run; state is %q", got)
+	}
+}
+
+// A producer blocked on a full mailbox when Stop begins is released with
+// ErrInstanceStopped, and its event comes off the count at once — it was never
+// on the mailbox for Stop to discard. Without a shutdown event, the two events
+// that did get on still run before Stop returns.
+func TestStopReleasesAProducerBlockedOnAFullMailbox(t *testing.T) {
+	entered := make(chan struct{}, 8)
+	release := make(chan struct{})
+
+	d := blockingFSM(entered, release)
+	d.QueueSize = 1
+	inst := startInstance(t, "worker", d)
+
+	inst.EnqueueEvent(Event{Name: "work"}) // taken by the loop and parked in its hook
+	<-entered
+	inst.EnqueueEvent(Event{Name: "work"}) // fills the one slot
+
+	refused := make(chan error, 1)
+	go func() { refused <- inst.EnqueueEvent(Event{Name: "work"}) }() // blocks
+	waitFor(t, func() bool { return rawPending(inst) == 3 },
+		"the third producer never blocked on the mailbox")
+
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- inst.Stop() }()
+
+	select {
+	case err := <-refused:
+		if !errors.Is(err, ErrInstanceStopped) {
+			t.Fatalf("the blocked producer should be refused with ErrInstanceStopped; got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("Stop did not release the producer blocked on the full mailbox")
+	}
+	if got := rawPending(inst); got != 2 {
+		t.Fatalf("the refused event should be off the count, leaving the one in flight and "+
+			"the one queued; got %d", got)
+	}
+
+	close(release)
+	if err := <-stopErr; err != nil {
+		t.Fatalf("Stop() error: %v", err)
+	}
+	if got, _ := inst.Count(context.Background()); got != 2 {
+		t.Fatalf("both events that reached the mailbox should have run; got %d transitions", got)
+	}
+	if got, depth := rawPending(inst), inst.QueueDepth(); got != 0 || depth != 0 {
+		t.Fatalf("a stopped machine is carrying nothing; got a count of %d, QueueDepth %d", got, depth)
+	}
+}
+
+// Producers racing Stop must not race the mailbox (go test -race reported the
+// close against the send, tsarna/vinculum-fsm#22), and must leave nothing on
+// the count: every event is either refused or run, or, with a shutdown event,
+// discarded by Stop. A small mailbox keeps producers blocked on it when Stop
+// arrives.
+func TestStopRacingProducers(t *testing.T) {
+	for _, shutdown := range []bool{false, true} {
+		name := "without shutdown event"
+		if shutdown {
+			name = "with shutdown event"
+		}
+		t.Run(name, func(t *testing.T) {
+			for round := 0; round < 20; round++ {
+				d := NewDefinition("idle")
+				d.AddState(&StateDef{Name: "idle"})
+				d.AddEvent(&EventDef{
+					Name:        "work",
+					Transitions: []*TransitionDef{{FromState: "idle", ToState: "idle"}},
+				})
+				if shutdown {
+					d.AddEvent(&EventDef{
+						Name:        "halt",
+						Transitions: []*TransitionDef{{FromState: "*", ToState: "idle"}},
+					})
+					d.ShutdownEvent = "halt"
+				}
+				d.QueueSize = 2
+				inst := startInstance(t, "worker", d)
+
+				var wg sync.WaitGroup
+				for i := 0; i < 16; i++ {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						for {
+							err := inst.EnqueueEvent(Event{Name: "work"})
+							if errors.Is(err, ErrInstanceStopped) {
+								return
+							}
+							if err != nil {
+								t.Errorf("unexpected refusal: %v", err)
+								return
+							}
+						}
+					}()
+				}
+				time.Sleep(time.Millisecond)
+				if err := inst.Stop(); err != nil {
+					t.Fatalf("Stop() error: %v", err)
+				}
+				wg.Wait()
+
+				if got, depth := rawPending(inst), inst.QueueDepth(); got != 0 || depth != 0 {
+					t.Fatalf("round %d: a stopped machine is carrying nothing; got a count of %d, "+
+						"QueueDepth %d", round, got, depth)
+				}
+			}
+		})
 	}
 }

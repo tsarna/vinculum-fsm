@@ -20,6 +20,7 @@ func (inst *Instance) Start(ctx context.Context) error {
 
 	inst.eventCh = make(chan Event, queueSize)
 	inst.shutdownCh = make(chan Event, 1)
+	inst.closedCh = make(chan struct{})
 
 	var wg sync.WaitGroup
 	inst.wg = &wg
@@ -64,13 +65,20 @@ func (inst *Instance) Stop() error {
 	if inst.definition.ShutdownEvent != "" {
 		inst.shutdownCh <- Event{Name: inst.definition.ShutdownEvent}
 	}
+	// Release any producer blocked on a full mailbox, then wait out every send
+	// still in flight. Each one holds sendMu for reading and, with closedCh
+	// closed, none can stay blocked, so the write lock cannot deadlock. Once it
+	// is taken, a producer sees stopped and refuses without touching eventCh,
+	// so closing the mailbox can no longer race a send.
+	close(inst.closedCh)
+	inst.sendMu.Lock()
+	inst.sendMu.Unlock()
 	close(inst.eventCh)
 	if inst.wg != nil {
 		inst.wg.Wait()
 	}
 	// Discard what the loop did not reach — a shutdown event ends it early —
-	// and take each off the count. Not a reset: a producer between its raise
-	// and its refused-send drop would leave the count at -1.
+	// and take each off the count.
 	for range inst.eventCh {
 		inst.pending.Add(-1)
 	}
@@ -88,7 +96,16 @@ func (inst *Instance) EnqueueEvent(evt Event) error {
 	// Errors name the machine, because the caller that surfaces one — an action
 	// that sent to a machine by name, a receiver settling a delivery — usually
 	// cannot say which machine refused it.
-	if inst.eventCh == nil || inst.stopped.Load() {
+	if inst.eventCh == nil {
+		return fmt.Errorf("fsm %q: %w", inst.name, ErrInstanceStopped)
+	}
+
+	// Held across the stopped check and the send, so that Stop, once it has
+	// taken the write lock, knows nothing is left that could send onto the
+	// mailbox it is about to close.
+	inst.sendMu.RLock()
+	defer inst.sendMu.RUnlock()
+	if inst.stopped.Load() {
 		return fmt.Errorf("fsm %q: %w", inst.name, ErrInstanceStopped)
 	}
 
@@ -104,25 +121,25 @@ func (inst *Instance) EnqueueEvent(evt Event) error {
 	return nil
 }
 
-// send puts evt on the mailbox, reporting ErrInstanceStopped if Stop closed it
-// underneath. The recover only contains tsarna/vinculum-fsm#22; the close is
-// still a race.
-func (inst *Instance) send(evt Event) (err error) {
-	defer func() {
-		if recover() != nil {
-			err = ErrInstanceStopped
-		}
-	}()
+// send puts evt on the mailbox, or reports ErrInstanceStopped if Stop begins
+// while it waits for room. The caller holds sendMu for reading.
+func (inst *Instance) send(evt Event) error {
 	if inst.onOwnLoop(evt.Ctx) {
 		select {
 		case inst.eventCh <- evt:
 			return nil
+		case <-inst.closedCh:
+			return ErrInstanceStopped
 		default:
 			return ErrMailboxFull
 		}
 	}
-	inst.eventCh <- evt
-	return nil
+	select {
+	case inst.eventCh <- evt:
+		return nil
+	case <-inst.closedCh:
+		return ErrInstanceStopped
+	}
 }
 
 // loopMark tags the context an event's hooks run under, so that an enqueue they
