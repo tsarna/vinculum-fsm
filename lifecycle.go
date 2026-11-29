@@ -18,24 +18,28 @@ func (inst *Instance) Start(ctx context.Context) error {
 		queueSize = defaultQueueSize
 	}
 
+	// The mailbox is built with the init event already at its head and only
+	// then published, so a producer racing Start is either refused, as before
+	// Start, or queues behind on_init. queueSize is at least 1, so the send
+	// cannot block. See tsarna/vinculum-fsm#25.
 	inst.eventCh = make(chan Event, queueSize)
 	inst.shutdownCh = make(chan Event, 1)
 	inst.closedCh = make(chan struct{})
+	inst.initCh = make(chan struct{})
+	inst.pending.Add(1)
+	inst.eventCh <- Event{Name: initEventName, internal: internalInit}
 
 	var wg sync.WaitGroup
 	inst.wg = &wg
+
+	// Published before the loop starts, so on_init can send to its own machine.
+	inst.started.Store(true)
 
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		inst.eventLoop(ctx)
 	}()
-
-	// Fire on_init for the initial state by enqueueing a synthetic init event.
-	// This runs through the event goroutine to ensure serialization.
-	inst.initCh = make(chan struct{})
-	inst.pending.Add(1)
-	inst.eventCh <- Event{Name: initEventName, internal: internalInit}
 
 	// Wait for on_init to complete before returning, so callers know the
 	// FSM is fully initialized.
@@ -59,7 +63,7 @@ func (inst *Instance) Stop() error {
 	// Never started -- Start is what creates eventCh/shutdownCh. Sending the
 	// shutdown event or closing eventCh below would otherwise block (nil send)
 	// or panic (close of nil channel).
-	if inst.eventCh == nil {
+	if !inst.started.Load() {
 		return nil
 	}
 	if inst.definition.ShutdownEvent != "" {
@@ -96,7 +100,7 @@ func (inst *Instance) EnqueueEvent(evt Event) error {
 	// Errors name the machine, because the caller that surfaces one — an action
 	// that sent to a machine by name, a receiver settling a delivery — usually
 	// cannot say which machine refused it.
-	if inst.eventCh == nil {
+	if !inst.started.Load() {
 		return fmt.Errorf("fsm %q: %w", inst.name, ErrInstanceStopped)
 	}
 

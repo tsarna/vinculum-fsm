@@ -2,6 +2,7 @@ package fsm
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -216,4 +217,83 @@ func TestLifecycle_StopBeforeStartWithShutdownEvent(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("Stop() before Start with shutdown_event blocked (nil channel send)")
 	}
+}
+
+// A producer racing Start is either refused or finds the init event already at
+// the head of the mailbox, so nothing runs before on_init. The producer only
+// needs the mailbox to exist to send onto it, so this also catches an
+// unsynchronised publication of it under -race. See tsarna/vinculum-fsm#25.
+func TestLifecycle_AnEventRacingStartRunsAfterOnInit(t *testing.T) {
+	for round := 0; round < 200; round++ {
+		var initDone, ranEarly atomic.Bool
+
+		d := NewDefinition("idle")
+		d.AddState(&StateDef{
+			Name: "idle",
+			OnInit: func(context.Context, *HookContext) error {
+				initDone.Store(true)
+				return nil
+			},
+		})
+		d.AddEvent(&EventDef{
+			Name: "work",
+			Transitions: []*TransitionDef{{
+				FromState: "idle",
+				ToState:   "idle",
+				Action: func(context.Context, *HookContext) error {
+					if !initDone.Load() {
+						ranEarly.Store(true)
+					}
+					return nil
+				},
+			}},
+		})
+		inst := NewInstance("test", d)
+		NewFsmCapsule(inst)
+
+		sent := make(chan struct{})
+		go func() {
+			defer close(sent)
+			for inst.EnqueueEvent(Event{Name: "work"}) != nil {
+			}
+		}()
+		if err := inst.Start(context.Background()); err != nil {
+			t.Fatalf("Start() error: %v", err)
+		}
+		<-sent
+		if err := inst.Stop(); err != nil {
+			t.Fatalf("Stop() error: %v", err)
+		}
+		if ranEarly.Load() {
+			t.Fatalf("round %d: an event enqueued during Start ran before on_init", round)
+		}
+	}
+}
+
+// on_init runs with the mailbox already open, so it can send to its own
+// machine.
+func TestLifecycle_OnInitCanEnqueueOntoItsOwnMachine(t *testing.T) {
+	d := NewDefinition("idle")
+	d.AddState(&StateDef{Name: "idle"})
+	d.AddState(&StateDef{Name: "ready"})
+	d.AddEvent(&EventDef{
+		Name:        "ready",
+		Transitions: []*TransitionDef{{FromState: "idle", ToState: "ready"}},
+	})
+	inst := NewInstance("test", d)
+	initErr := make(chan error, 1)
+	d.States["idle"].OnInit = func(ctx context.Context, _ *HookContext) error {
+		initErr <- inst.EnqueueEvent(Event{Name: "ready", Ctx: ctx})
+		return nil
+	}
+	NewFsmCapsule(inst)
+	if err := inst.Start(context.Background()); err != nil {
+		t.Fatalf("Start() error: %v", err)
+	}
+	t.Cleanup(func() { inst.Stop() })
+
+	if err := <-initErr; err != nil {
+		t.Fatalf("on_init could not send to its own machine: %v", err)
+	}
+	waitFor(t, func() bool { return inst.CurrentState() == "ready" }, "the event on_init sent to run")
 }

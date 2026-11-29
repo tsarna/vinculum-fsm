@@ -28,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   had not. The loop now runs a waiting shutdown event before it leaves on a
   closed mailbox, so a machine with a `shutdown_event` always reaches it.
 
+- **An event sent while `Start` is running no longer runs before `on_init`**
+  (#25). `Start` published the mailbox before putting the init event on it, so
+  a producer that got in between — in vinculum, a bus already dispatching to
+  the machine as it starts — had its event handled ahead of `on_init`. The
+  publication was also unsynchronised, a data race `go test -race` reported.
+  `Start` now builds the mailbox with the init event already at its head and
+  publishes it atomically, so a racing producer is either refused with
+  `ErrInstanceStopped`, as before `Start`, or queues behind `on_init`.
+
 ## [0.9.0] - 2026-11-27
 
 ### Changed
