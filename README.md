@@ -17,7 +17,7 @@ interface, making it a natural building block for reactive systems.
 - **Event queue** with single-goroutine processing for safe, serialized transitions
 - **MQTT-style topic matching** with named parameter extraction (`+name`, `#name`)
 - **Priority shutdown** via a dedicated shutdown event channel
-- **OpenTelemetry tracing** with per-transition spans and hook error recording
+- **OpenTelemetry tracing** with a span per event that runs a hook, and hook error recording
 - **Thread-safe reads** — state and storage queries use `RWMutex`, independent of the event goroutine
 - **cty capsule type** for embedding in HCL-based configuration systems
 

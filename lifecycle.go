@@ -7,6 +7,7 @@ import (
 	"sync/atomic"
 
 	bus "github.com/tsarna/vinculum-bus"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 // Start launches the event processing goroutine, starts reactive expressions
@@ -308,6 +309,12 @@ func (inst *Instance) runQueued(ctx context.Context, evt Event) {
 func (inst *Instance) processInit(ctx context.Context) {
 	initialState := inst.definition.States[inst.currentState]
 	if initialState != nil && initialState.OnInit != nil {
+		ctx, span := inst.startSpan(ctx, "on_init",
+			attribute.String("fsm.new_state", inst.currentState),
+		)
+		if span != nil {
+			defer span.End()
+		}
 		hookCtx := &HookContext{
 			Fsm: inst.capsuleVal,
 		}
