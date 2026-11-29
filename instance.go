@@ -37,7 +37,10 @@ type Instance struct {
 	// tracer is set via SetTracerProvider. If nil, no spans are created.
 	tracer trace.Tracer
 
-	// eventCh, shutdownCh and closedCh are created at Start time.
+	// eventCh, shutdownCh, closedCh and initCh are created at Start time,
+	// which then sets started. Anything that may run concurrently with Start
+	// checks started before touching them, which orders the reads after the
+	// writes.
 	eventCh    chan Event
 	shutdownCh chan Event
 	// closedCh is closed by Stop to release producers blocked on a full
@@ -50,6 +53,7 @@ type Instance struct {
 
 	initCh  chan struct{}
 	wg      *sync.WaitGroup
+	started atomic.Bool
 	stopped atomic.Bool
 
 	// pending counts events offered to the mailbox and not yet finished. It is
@@ -247,7 +251,7 @@ func (inst *Instance) Count(_ context.Context) (int64, error) {
 // currently queued for processing. The event being processed is not included;
 // QueueDepth counts it.
 func (inst *Instance) Length(_ context.Context) (int64, error) {
-	if inst.eventCh == nil {
+	if !inst.started.Load() {
 		return 0, nil
 	}
 	return int64(len(inst.eventCh)), nil
