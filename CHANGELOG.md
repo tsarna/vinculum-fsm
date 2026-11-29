@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-11-29
+
 ### Fixed
 
 - **`Stop` no longer closes the mailbox under a producer still sending on it**
