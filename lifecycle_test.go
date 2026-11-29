@@ -131,6 +131,38 @@ func TestLifecycle_ShutdownEventPriority(t *testing.T) {
 	}
 }
 
+// When Stop lands while the loop is between its post-event priority check and
+// its outer select, the loop finds the mailbox closed and the shutdown event
+// waiting at once, and select picks either (tsarna/vinculum-fsm#24). The loop
+// is run here from exactly that state; each round takes the closed-mailbox
+// case half the time, so a loop that returned there without the shutdown event
+// would fail all but 2^-64 of the time.
+func TestLifecycle_ShutdownEventWithMailboxClosed(t *testing.T) {
+	for round := 0; round < 64; round++ {
+		d := NewDefinition("running")
+		d.AddState(&StateDef{Name: "running"})
+		d.AddState(&StateDef{Name: "stopped"})
+		d.ShutdownEvent = "shutdown"
+		d.AddEvent(&EventDef{
+			Name:        "shutdown",
+			Transitions: []*TransitionDef{{FromState: "*", ToState: "stopped"}},
+		})
+		inst := NewInstance("test", d)
+		NewFsmCapsule(inst)
+
+		inst.eventCh = make(chan Event, 1)
+		inst.shutdownCh = make(chan Event, 1)
+		inst.shutdownCh <- Event{Name: d.ShutdownEvent}
+		close(inst.eventCh)
+		inst.eventLoop(context.Background())
+
+		if got := inst.CurrentState(); got != "stopped" {
+			t.Fatalf("round %d: the loop left without running the shutdown event; state is %q",
+				round, got)
+		}
+	}
+}
+
 func TestLifecycle_StopWithoutShutdownEvent(t *testing.T) {
 	d := NewDefinition("idle")
 	d.AddState(&StateDef{Name: "idle"})
