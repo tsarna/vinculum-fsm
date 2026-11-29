@@ -37,12 +37,20 @@ type Instance struct {
 	// tracer is set via SetTracerProvider. If nil, no spans are created.
 	tracer trace.Tracer
 
-	// eventCh and shutdownCh are created at Start time.
+	// eventCh, shutdownCh and closedCh are created at Start time.
 	eventCh    chan Event
 	shutdownCh chan Event
-	initCh     chan struct{}
-	wg         *sync.WaitGroup
-	stopped    atomic.Bool
+	// closedCh is closed by Stop to release producers blocked on a full
+	// mailbox. sendMu is held for reading across every send onto eventCh, so
+	// once Stop has closed closedCh, taking it for writing waits out the sends
+	// in flight; after that no producer can reach eventCh, and Stop can close
+	// it. See tsarna/vinculum-fsm#22.
+	closedCh chan struct{}
+	sendMu   sync.RWMutex
+
+	initCh  chan struct{}
+	wg      *sync.WaitGroup
+	stopped atomic.Bool
 
 	// pending counts events offered to the mailbox and not yet finished. It is
 	// raised before an event is offered — by EnqueueEvent, or by Start for its

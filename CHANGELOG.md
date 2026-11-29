@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`Stop` no longer closes the mailbox under a producer still sending on it**
+  (#22). Closing the channel concurrently with a send was a data race, which
+  `go test -race` reported, and a host reaches it in an ordinary shutdown: a
+  bus still dispatching, a timer, or another machine's hook can all be inside
+  `EnqueueEvent` while the machine is stopped. `Stop` now first releases any
+  producer blocked on a full mailbox, which gets `ErrInstanceStopped`, then
+  waits for every send in flight to finish before closing the mailbox. Accepted
+  events are handled as before: without a `shutdown_event` they all run before
+  `Stop` returns, and with one, whatever is still queued is discarded.
+  `QueueDepth` reads zero once `Stop` returns.
+
 ## [0.9.0] - 2026-11-27
 
 ### Changed
