@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/tsarna/ctyx v0.7.0
-	github.com/tsarna/vinculum-bus v0.20.0
+	github.com/tsarna/vinculum-bus v0.21.0
 	github.com/zclconf/go-cty v1.20.0
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/trace v1.47.0
