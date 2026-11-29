@@ -244,7 +244,15 @@ func (inst *Instance) eventLoop(ctx context.Context) {
 		select {
 		case evt, ok := <-inst.eventCh:
 			if !ok {
-				// Channel closed -- shutdown without shutdown_event.
+				// Stop sends the shutdown event before it closes the mailbox,
+				// so a configured one is already waiting here. Both cases of
+				// the outer select can be ready at once and either may be
+				// chosen, so pick it up before leaving.
+				select {
+				case evt := <-inst.shutdownCh:
+					inst.runOnLoop(ctx, evt, inst.processEvent)
+				default:
+				}
 				return
 			}
 			inst.runOnLoop(ctx, evt, inst.runQueued)

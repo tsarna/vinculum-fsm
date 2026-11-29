@@ -20,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Stop` returns, and with one, whatever is still queued is discarded.
   `QueueDepth` reads zero once `Stop` returns.
 
+- **`Stop` no longer occasionally skips the `shutdown_event`** (#24). When
+  `Stop` arrived while the event loop was between handling one event and
+  waiting for the next, the loop could find the mailbox closed and the shutdown
+  event waiting at the same moment, and half the time it took the closed
+  mailbox and returned without running the shutdown event or reporting that it
+  had not. The loop now runs a waiting shutdown event before it leaves on a
+  closed mailbox, so a machine with a `shutdown_event` always reaches it.
+
 ## [0.9.0] - 2026-11-27
 
 ### Changed
